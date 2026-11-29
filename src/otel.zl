@@ -1,0 +1,265 @@
+// otel: OpenTelemetry for Zell.
+//
+// Traces and metrics go to an OTLP/HTTP collector (/v1/traces and
+// /v1/metrics, JSON encoding) and the same metrics stay available in the
+// Prometheus text format of diag for /metrics. Spans are the diag spans
+// (diag.StartSpan), so http tracing and the web middlewares need no extra
+// wiring; metrics are the diag counters, gauges and histograms.
+//
+//	var p = otel.Start(otel.Config{Endpoint: "http://collector:4318", Service: "orders"})
+//	defer await p.Shutdown()
+namespace otel
+
+// Config of the exporter.
+struct Config {
+    // Endpoint is the OTLP/HTTP base URL ("http://localhost:4318").
+    Endpoint string
+    // Service is the service.name resource attribute.
+    Service string
+    // MetricInterval is the push period in milliseconds (15000 when 0).
+    MetricInterval int
+    // TraceBatch is the number of spans per trace POST (64 when 0).
+    TraceBatch int
+    // NoTraces and NoMetrics turn a signal off (metrics only in Prometheus).
+    NoTraces  bool
+    NoMetrics bool
+}
+
+// Config with the defaults filled in.
+func ConfigWith(endpoint string, service string) Config {
+    return Config{Endpoint: endpoint, Service: service}
+}
+
+func withDefaults(c Config) Config {
+    var out = c
+    if out.Service == "" {
+        out.Service = "zell"
+    }
+    if out.TraceBatch <= 0 {
+        out.TraceBatch = 64
+    }
+    if out.MetricInterval <= 0 {
+        out.MetricInterval = 15000
+    }
+    return out
+}
+
+// The running exporter.
+struct Provider {
+    Config Config
+    exporter *diag.OtlpExporter
+    startNanos int
+    stop    task.Event
+    guard   int
+    // Posts: trace and metric requests made; LastError of the last failure.
+    Posts     int
+    LastError string
+    started   bool
+
+    // PushMetrics sends the metrics collected so far now.
+    async func PushMetrics() void! {
+        if this.Config.NoMetrics || this.Config.Endpoint == "" {
+            return
+        }
+        await pushMetrics(this)?
+    }
+
+    // PushTraces sends the queued spans now (the queue is drained, the
+    // exporter stays in use).
+    async func PushTraces() void! {
+        if this.exporter == nil {
+            return
+        }
+        await this.exporter.Shutdown()
+    }
+
+    // Shutdown stops the metric loop, sends the remaining spans and metrics
+    // and shuts the diag exporters down.
+    async func Shutdown() void! {
+        if !this.started {
+            return
+        }
+        this.started = false
+        this.stop.Fire()
+        if this.exporter != nil {
+            await this.exporter.Shutdown()
+        }
+        if !this.Config.NoMetrics && this.Config.Endpoint != "" {
+            await pushMetrics(this)?
+        }
+        await diag.Shutdown()
+    }
+}
+
+func recordError(p *Provider, err error) {
+    task.rtLock(&p.guard)
+    p.LastError = err.Message()
+    task.rtUnlock(&p.guard)
+}
+
+func notePost(p *Provider) {
+    task.rtLock(&p.guard)
+    p.Posts += 1
+    task.rtUnlock(&p.guard)
+}
+
+// Start registers the OTLP trace exporter with diag and begins pushing
+// metrics; the Prometheus endpoint (diag.ServeMetrics) keeps working.
+func Start(c Config) *Provider {
+    var cfg = withDefaults(c)
+    diag.SetServiceName(cfg.Service)
+    var p = new Provider{Config: cfg, startNanos: time.NowNanos(), stop: task.Event.New(), started: true}
+    if !cfg.NoTraces && cfg.Endpoint != "" {
+        var e = diag.NewOtlpExporter(cfg.Endpoint)
+        e.BatchSize = cfg.TraceBatch
+        diag.AddExporter(e)
+        p.exporter = e
+    }
+    if !cfg.NoMetrics && cfg.Endpoint != "" {
+        task.Go(async func() {
+            for {
+                await task.Any(task.Delay(cfg.MetricInterval), p.stop.Wait())
+                if !isStarted(p) {
+                    return
+                }
+                try {
+                    await pushMetrics(p)?
+                } catch err {
+                    recordError(p, err)
+                }
+            }
+        })
+    }
+    return p
+}
+
+func isStarted(p *Provider) bool {
+    return p.started
+}
+
+async func pushMetrics(p *Provider) void! {
+    var fams = diag.Snapshot()
+    var body = MetricsJson(p.Config.Service, p.startNanos, time.NowNanos(), fams)
+    var url = strings.TrimSuffix(p.Config.Endpoint, "/") + "/v1/metrics"
+    var res = await net.http.Post(url, body, "application/json")?
+    if res.Status < 200 || res.Status >= 300 {
+        return error("otel: the collector answered " + strconv.Itoa(res.Status) + " to /v1/metrics: " + res.Body)
+    }
+    notePost(p)
+}
+
+// MetricsJson is an ExportMetricsServiceRequest (OTLP/JSON) for the
+// metric families, with sample times startNanos..nowNanos.
+func MetricsJson(service string, startNanos int, nowNanos int, fams []diag.MetricFamily) string {
+    var b = strings.Builder{}
+    b.Write("{\"resourceMetrics\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":" +
+        encoding.json.Quote(service) + "}}]},\"scopeMetrics\":[{\"scope\":{\"name\":\"zell.otel\"},\"metrics\":[")
+    var first = true
+    for f in fams {
+        if len(f.Samples) == 0 {
+            continue
+        }
+        var body = metricJson(f, startNanos, nowNanos)
+        if body == "" {
+            continue
+        }
+        if !first {
+            b.Write(",")
+        }
+        first = false
+        b.Write(body)
+    }
+    b.Write("]}]}]}")
+    return b.String()
+}
+
+func metricJson(f diag.MetricFamily, startNanos int, nowNanos int) string {
+    var b = strings.Builder{}
+    var head = "{\"name\":" + encoding.json.Quote(f.Name) + ",\"description\":" + encoding.json.Quote(f.Help)
+    switch f.Kind {
+        case "counter":
+            var dps = dataPoints(f, startNanos, nowNanos, false)
+            if dps == "" {
+                return ""
+            }
+            b.Write(head + ",\"sum\":{\"dataPoints\":[" + dps + "],\"aggregationTemporality\":2,\"isMonotonic\":true}}")
+        case "gauge":
+            var dps = dataPoints(f, startNanos, nowNanos, false)
+            if dps == "" {
+                return ""
+            }
+            b.Write(head + ",\"gauge\":{\"dataPoints\":[" + dps + "]}}")
+        case "histogram":
+            var dps = dataPoints(f, startNanos, nowNanos, true)
+            if dps == "" {
+                return ""
+            }
+            b.Write(head + ",\"histogram\":{\"dataPoints\":[" + dps + "],\"aggregationTemporality\":2}}")
+        default:
+            return ""
+    }
+    return b.String()
+}
+
+func dataPoints(f diag.MetricFamily, startNanos int, nowNanos int, hist bool) string {
+    var b = strings.Builder{}
+    var first = true
+    for s in f.Samples {
+        var num = fmt.Format("{0}", s.Value)
+        if hist {
+            num = fmt.Format("{0}", s.Sum)
+        }
+        if !isFinite(s.Value) || !isFinite(s.Sum) {
+            continue
+        }
+        if !first {
+            b.Write(",")
+        }
+        first = false
+        b.Write("{\"attributes\":" + attributes(f.LabelNames, s.LabelValues) +
+            ",\"startTimeUnixNano\":\"" + strconv.Itoa(startNanos) + "\"" +
+            ",\"timeUnixNano\":\"" + strconv.Itoa(nowNanos) + "\"")
+        if hist {
+            b.Write(",\"count\":\"" + strconv.Itoa(s.Count) + "\",\"sum\":" + num)
+            b.Write(",\"bucketCounts\":[")
+            for i, c in s.BucketCounts {
+                if i > 0 {
+                    b.Write(",")
+                }
+                b.Write("\"" + strconv.Itoa(c) + "\"")
+            }
+            b.Write("],\"explicitBounds\":[")
+            for i, u in f.Buckets {
+                if i > 0 {
+                    b.Write(",")
+                }
+                b.Write(fmt.Format("{0}", u))
+            }
+            b.Write("]}")
+        } else {
+            b.Write(",\"asDouble\":" + num + "}")
+        }
+    }
+    return b.String()
+}
+
+func attributes(names []string, values []string) string {
+    var b = strings.Builder{}
+    b.Write("[")
+    for i, n in names {
+        if i > 0 {
+            b.Write(",")
+        }
+        var v = ""
+        if i < len(values) {
+            v = values[i]
+        }
+        b.Write("{\"key\":" + encoding.json.Quote(n) + ",\"value\":{\"stringValue\":" + encoding.json.Quote(v) + "}}")
+    }
+    b.Write("]")
+    return b.String()
+}
+
+func isFinite(x float) bool {
+    return !math.IsNaN(x) && !math.IsInf(x, 1) && !math.IsInf(x, -1)
+}

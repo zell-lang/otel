@@ -1,0 +1,127 @@
+// OTLP/JSON encoding and the exporter against a local collector.
+namespace otel
+
+import io
+
+struct Sink {
+    guard  int
+    paths  []string
+    bodies []string
+
+    func Serve(req *net.http.Request, res *net.http.Response) Task<void!> {
+        var self = this
+        return (async func() void! {
+            task.rtLock(&self.guard)
+            self.paths = append(self.paths, req.Path)
+            self.bodies = append(self.bodies, req.Body)
+            task.rtUnlock(&self.guard)
+            res.Text(200, "{}")
+        })()
+    }
+
+    func Seen(path string) bool {
+        for p in this.paths {
+            if p == path {
+                return true
+            }
+        }
+        return false
+    }
+
+    func BodyWith(path string, part string) bool {
+        for i, p in this.paths {
+            if p == path && strings.Contains(this.bodies[i], part) {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+func ExampleMetricsJson() {
+    var c = diag.NewCounter("otel_test_requests_total", "Requests.", ["route"])
+    c.With(["/orders"]).Add(3)
+    var g = diag.NewGauge("otel_test_queue", "Queue.", [])
+    g.Set(7)
+    var h = diag.NewHistogram("otel_test_latency_seconds", "Latency.", [], [0.1, 1])
+    h.Observe(0.05)
+    h.Observe(2)
+    var body = MetricsJson("orders", 1000, 2000, diag.Snapshot())
+    println(strings.Contains(body, "\"name\":\"otel_test_requests_total\""))
+    println(strings.Contains(body, "\"asDouble\":3"))
+    println(strings.Contains(body, "\"key\":\"route\""))
+    println(strings.Contains(body, "\"value\":{\"stringValue\":\"/orders\"}"))
+    println(strings.Contains(body, "\"name\":\"otel_test_queue\""))
+    println(strings.Contains(body, "\"asDouble\":7"))
+    println(strings.Contains(body, "\"name\":\"otel_test_latency_seconds\""))
+    println(strings.Contains(body, "\"count\":\"2\""))
+    println(strings.Contains(body, "\"bucketCounts\":[\"1\",\"1\"]"))
+    println(strings.Contains(body, "\"explicitBounds\":[0.1,1]"))
+    println(strings.Contains(body, "\"aggregationTemporality\":2"))
+    println(strings.Contains(body, "\"key\":\"service.name\""))
+    println(strings.Contains(body, "\"stringValue\":\"orders\""))
+    // Output:
+    // true
+    // true
+    // true
+    // true
+    // true
+    // true
+    // true
+    // true
+    // true
+    // true
+    // true
+    // true
+    // true
+}
+
+async func ExamplePush() {
+    var sink = new Sink{}
+    try {
+        var srv = net.http.test.NewServer(sink)?
+        var p = Start(Config{Endpoint: srv.URL, Service: "orders", MetricInterval: 60000})
+        diag.NewCounter("otel_push_total", "Pushes.", []).Inc()
+
+        // A finished span goes to /v1/traces (TraceBatch is 64, so flush).
+        var sp = diag.StartSpan("otel.example")
+        sp.SetAttribute("order", 42)
+        sp.End()
+        await p.PushTraces()?
+
+        await p.PushMetrics()?
+        await p.Shutdown()?
+        await srv.Close()
+        println(sink.Seen("/v1/traces"))
+        println(sink.Seen("/v1/metrics"))
+        println(sink.BodyWith("/v1/traces", "\"name\":\"otel.example\""))
+        println(sink.BodyWith("/v1/traces", "\"order\""))
+        println(sink.BodyWith("/v1/metrics", "otel_push_total"))
+        println(sink.BodyWith("/v1/metrics", "\"service.name\""))
+        println(p.Posts >= 1)
+    } catch err {
+        println("error:", err.Message())
+    }
+    // Output:
+    // true
+    // true
+    // true
+    // true
+    // true
+    // true
+    // true
+}
+
+async func ExampleDisabled() {
+    var p = Start(Config{Endpoint: "", Service: "quiet"})
+    try {
+        await p.PushMetrics()?
+        await p.PushTraces()?
+        await p.Shutdown()?
+    } catch err {
+        println("error:", err.Message())
+    }
+    println("ok")
+    // Output:
+    // ok
+}

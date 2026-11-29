@@ -1,0 +1,7 @@
+[package]
+name = "otel"
+version = "1.0.0"
+namespace = "otel"
+
+license = "MIT"
+description = "OpenTelemetry for Zell: OTLP/HTTP traces and metrics on top of diag"
